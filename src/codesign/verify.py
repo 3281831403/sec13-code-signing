@@ -10,6 +10,7 @@ POLICIES = ("strict", "relaxed")
 DEFAULT_POLICY = "strict"
 MARKER = "SIGBLOCK"
 HEX = frozenset("0123456789abcdef")
+HEX_ANY_CASE = frozenset("0123456789abcdefABCDEF")
 MAX_NAME = 128
 MAX_BYTES = 8192
 MAX_CHAIN = 4
@@ -17,7 +18,7 @@ MAX_PUBLISHER = 128
 
 
 def _text(value, limit, low=1):
-    if not isinstance(value, str) or not value.isascii():
+    if not isinstance(value, str) or not value.isascii() or not value.isprintable():
         raise ValueError(ERROR)
     if not low <= len(value) <= limit:
         raise ValueError(ERROR)
@@ -32,12 +33,13 @@ def _count(value, low, high):
     return value
 
 
-def _hex(value, width=None):
+def _hex(value, width=None, lower_only=True):
     if not isinstance(value, str) or not value.isascii():
         raise ValueError(ERROR)
     if not value or (width is not None and len(value) != width):
         raise ValueError(ERROR)
-    if len(value) % 2 != 0 or any(char not in HEX for char in value):
+    allowed = HEX if lower_only else HEX_ANY_CASE
+    if len(value) % 2 != 0 or any(char not in allowed for char in value):
         raise ValueError(ERROR)
     return value
 
@@ -58,11 +60,12 @@ def profile(policy=DEFAULT_POLICY):
 
 def pe_digest(bytes_hex):
     """Hash only the image bytes that precede the signature block."""
-    data = bytes.fromhex(_hex(bytes_hex))
+    data = bytes.fromhex(_hex(bytes_hex, lower_only=False))
     marker = MARKER.encode("ascii")
-    cut = data.find(marker.lower())
-    image = data
-    return hashlib.sha256(image).hexdigest()
+    cut = data.find(marker)
+    if cut != -1:
+        data = data[:cut]
+    return hashlib.sha256(data).hexdigest()
 
 
 def parse_artifact(document):
@@ -72,7 +75,7 @@ def parse_artifact(document):
     if set(document) != {"name", "bytes_hex", "publisher"}:
         raise ValueError(ERROR)
     name = _text(document["name"], MAX_NAME)
-    raw = _hex(document["bytes_hex"])
+    raw = _hex(document["bytes_hex"], lower_only=False)
     if len(raw) > MAX_BYTES:
         raise ValueError(ERROR)
     publisher = _text(document["publisher"], MAX_PUBLISHER)
@@ -156,7 +159,7 @@ def verify_signature(state, envelope, keys):
         return state
     if not isinstance(keys, dict) or not keys:
         raise ValueError(ERROR)
-    if envelope["digest"][:8] != state["digest"][:8]:
+    if envelope["digest"] != state["digest"]:
         raise ValueError(ERROR)
     if envelope["publisher"] != state["publisher"]:
         raise ValueError(ERROR)
@@ -165,7 +168,10 @@ def verify_signature(state, envelope, keys):
     leaf = envelope["chain"][0]["subject"]
     expected = hashlib.sha256(
         _signature_material(
-            state["digest"], "", leaf, keys[envelope["publisher"]]
+            state["digest"],
+            envelope["publisher"],
+            leaf,
+            keys[envelope["publisher"]],
         ).encode("ascii")
     ).hexdigest()
     if envelope["signature"] != expected:
@@ -188,6 +194,14 @@ def verify_chain(state, envelope, roots, now=0):
     chain = envelope["chain"]
     if chain[0]["subject"] != state["publisher"]:
         raise ValueError(ERROR)
+    for index, cert in enumerate(chain):
+        if cert["not_before"] > now or cert["not_after"] < now:
+            raise ValueError(ERROR)
+        if index + 1 < len(chain):
+            if cert["issuer"] != chain[index + 1]["subject"]:
+                raise ValueError(ERROR)
+    if chain[-1]["subject"] not in roots:
+        raise ValueError(ERROR)
     out = dict(state)
     out["state"] = "chain"
     out["stage"] = "chain"
@@ -209,22 +223,27 @@ def verify_timestamp(state, envelope, tsa_keys, now=0, policy=DEFAULT_POLICY):
     now = _count(now, 0, 10**10)
     stamp = envelope["timestamp"]
     if stamp is None:
+        if policy == "strict":
+            raise ValueError(ERROR)
         out = dict(state)
         out["state"] = "timestamp"
         out["stage"] = "timestamp"
         out["stages"] = list(STAGES[:4])
+        out["timestamp"] = 0
         return out
     if not isinstance(tsa_keys, dict) or not tsa_keys:
         raise ValueError(ERROR)
     if stamp["tsa"] not in tsa_keys:
         raise ValueError(ERROR)
+    if stamp["time"] > now:
+        raise ValueError(ERROR)
     leaf = envelope["chain"][0]
     if stamp["time"] < leaf["not_before"] or stamp["time"] > leaf["not_after"]:
         raise ValueError(ERROR)
     expected = hashlib.sha256(
-        _timestamp_material("", stamp["time"], tsa_keys[stamp["tsa"]]).encode(
-            "ascii"
-        )
+        _timestamp_material(
+            state["digest"], stamp["time"], tsa_keys[stamp["tsa"]]
+        ).encode("ascii")
     ).hexdigest()
     if stamp["signature"] != expected:
         raise ValueError(ERROR)
